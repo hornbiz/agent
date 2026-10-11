@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 
 from agent.job import job, step
@@ -32,11 +33,16 @@ class SSHProxy(Server):
 
     @step("Add User to Proxy")
     def add_user(self, name):
-        return self.docker_execute(f"useradd -m -p '*' {name}")
+        try:
+            return self.docker_execute(f"useradd -m -p '*' {name}")
+        except subprocess.CalledProcessError as e:
+            if "already exists" in (e.output or ""):
+                return None
+            raise
 
     @step("Add Certificate to User")
     def add_certificate(self, name, certificate):
-        self.docker_execute(f"mkdir /home/{name}/.ssh")
+        self.docker_execute(f"mkdir -p /home/{name}/.ssh")
         self.docker_execute(f"chown {name}:{name} /home/{name}/.ssh")
         for key, value in certificate.items():
             source = tempfile.mkstemp()[1]

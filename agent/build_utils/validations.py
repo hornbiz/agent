@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import glob
 import json
 import os
 import re
@@ -159,16 +160,71 @@ def get_python_path(dirpath: str) -> str:
             pyproject_data = tomli.load(f)
             requires_python = pyproject_data.get("project", {}).get("requires-python")
             if requires_python:
-                version_spec = sv.SimpleSpec(requires_python)
-                if version_spec.match(sv.Version("3.14.0")):
-                    # try to resolve python3.14 path
-                    python_path = shutil.which("python3.14")
-                    if python_path:
-                        return python_path
-                    # Temporary hardcoding until python 3.14 until we move to build server
-                    return "/usr/bin/python3.14"
+                python_path = _find_matching_python(sv.SimpleSpec(requires_python))
+                if python_path:
+                    return python_path
 
     return _get_server_python_path()
+
+
+def _find_matching_python(version_spec: sv.SimpleSpec) -> str | None:
+    """Return the path of an installed interpreter satisfying version_spec.
+
+    RQ workers run under supervisord with a minimal PATH that excludes
+    ~/.local/bin, so `shutil.which` alone misses uv-managed interpreters.
+    Look through the usual locations too and confirm the interpreter's
+    actual version matches the requirement.
+    """
+    for command in ("python3.14", "python3.13", "python3.12"):
+        for python_path in _python_candidate_paths(command):
+            version = _python_version(python_path)
+            if version and version_spec.match(version):
+                return python_path
+
+    return None
+
+
+def _python_candidate_paths(command: str) -> list[str]:
+    """Candidate locations for `command`, PATH first."""
+    candidates = []
+    if found := shutil.which(command):
+        candidates.append(found)
+
+    home = os.path.expanduser("~")
+    candidates.append(os.path.join(home, ".local", "bin", command))
+    candidates.extend(
+        glob.glob(os.path.join(home, ".local", "share", "uv", "python", "*", "bin", command))
+    )
+    candidates.extend(
+        [
+            os.path.join("/usr", "local", "bin", command),
+            os.path.join("/usr", "bin", command),
+        ]
+    )
+
+    return candidates
+
+
+def _python_version(python_path: str) -> sv.Version | None:
+    """Return interpreter version (e.g. 3.14.7) or None if it can't run."""
+    try:
+        result = subprocess.run(
+            [python_path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    stdout = (result.stdout or result.stderr).strip()
+    if not stdout.startswith("Python "):
+        return None
+
+    try:
+        return sv.Version(stdout.removeprefix("Python "))
+    except ValueError:
+        return None
 
 
 def _get_server_python_path() -> str:

@@ -350,6 +350,11 @@ class Proxy(Server):
                 "nginx_directory": config["nginx_directory"],
                 "error_pages_directory": self.error_pages_directory,
                 "tls_protocols": config.get("tls_protocols"),
+                "large_upload_hosts": config.get("large_upload_hosts", []),
+                "large_upload_path": config.get(
+                    "large_upload_path", "/api/method/press.api.site.receive_upload"
+                ),
+                "large_upload_body_size": config.get("large_upload_body_size", "5g"),
             }
 
         self._render_template(

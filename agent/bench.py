@@ -203,13 +203,33 @@ class Bench(Base):
     def bench_new_site(self, name, mariadb_root_password, admin_password):
         site_database, temp_user, temp_password = self.create_mariadb_user(name, mariadb_root_password)
         try:
-            return self.docker_execute(
+            # Clear stale/partial state from previous failed attempts (idempotent retries).
+            # Drop both the database and the site user: a lingering site user keeps its
+            # old password, but bench new-site only issues CREATE USER IF NOT EXISTS, so
+            # the stale user would reject the fresh db_password (Access denied ... using
+            # password: YES) during bootstrap.
+            self.execute(
+                f"mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} "
+                f'-e "DROP DATABASE IF EXISTS {site_database}"'
+            )
+            self.execute(
+                f"mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} "
+                f"-e \"DROP USER IF EXISTS '{site_database}'@'%'\""
+            )
+            self.docker_execute(f"rm -rf sites/{name}", as_root=True)
+            result = self.docker_execute(
                 f"bench new-site --no-mariadb-socket "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
                 f"--admin-password {admin_password} "
                 f"--db-name {site_database} {name}"
             )
+            # bench new-site runs in the container as UID 1000 (ubuntu), so the
+            # created site dir is owned by ubuntu:ubuntu with mode 755. The host
+            # agent user (frappe) then needs to write site_config.json (and its
+            # lock file) inside it, so make the site dir writable on the host.
+            self.execute(f"sudo chmod -R 777 sites/{name}")
+            return result
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)
 
@@ -460,9 +480,18 @@ class Bench(Base):
         if not os.path.exists(download_directory):
             os.mkdir(download_directory)
         directory = tempfile.mkdtemp(prefix="agent-upload-", suffix=f"-{name}", dir=download_directory)
+        # mkdtemp creates the directory as 0700. The bench that consumes these files runs in
+        # a container as its own user, and on hosts where the agent's uid differs from the
+        # container's uid it cannot traverse a 0700 directory, so the restore fails with a
+        # misleading "file not found". The staged files are transient and get deleted by
+        # delete_downloaded_files, so make the directory traversable instead.
+        os.chmod(directory, 0o755)
         database_file = download_file(database_url, prefix=directory) if database_url else ""
         private_file = download_file(private_url, prefix=directory) if private_url else ""
         public_file = download_file(public_url, prefix=directory) if public_url else ""
+        for f in (database_file, private_file, public_file):
+            if f:
+                os.chmod(f, 0o644)
         return {
             "directory": directory,
             "database": database_file,
@@ -1019,7 +1048,11 @@ class Bench(Base):
         self.git_apply(app, revert, patch_container_path)
 
         if build_assets:
-            self.rebuild()
+            # Build only the app that was patched. A full `bench build` rebuilds
+            # every app (frappe, erpnext, ...) and needs far more memory than a
+            # bench container has, so it gets OOM-killed. The patch only touches
+            # `app`, so scoping the build to it is both sufficient and safe.
+            self.rebuild(apps=[app])
 
         self.restart()
 

@@ -215,6 +215,34 @@ server {
 		proxy_pass $socket_upstream_hash;
 	}
 
+	{% if ns.host in large_upload_hosts %}
+	# Staging endpoint for large uploads. Scoped to a single path so that every
+	# other request keeps the server level client_max_body_size above.
+	location = {{ large_upload_path }} {
+		proxy_http_version 1.1;
+
+		client_max_body_size {{ large_upload_body_size }};
+		proxy_read_timeout 7200;
+		proxy_send_timeout 7200;
+		client_body_timeout 7200;
+		proxy_buffering off;
+		proxy_buffer_size 8k;
+		proxy_buffers 8 8k;
+		proxy_busy_buffers_size 8k;
+
+		proxy_set_header Host $host;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $remote_addr;
+		proxy_set_header X-Client-Port $remote_port;
+		proxy_set_header X-Forwarded-Proto $scheme;
+		proxy_set_header Connection "";
+
+		more_set_headers "X-Proxy-Upstream: $upstream_server_hash";
+
+		proxy_pass $upstream_server_hash;
+	}
+	{% endif %}
+
 	location / {
 		proxy_http_version 1.1;
 

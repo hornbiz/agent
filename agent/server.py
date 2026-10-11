@@ -63,10 +63,18 @@ class Server(Base):
         return self.config.get("backup_workers", 1)
 
     def docker_login(self, registry):
+        if not registry.get("username") or not registry.get("password"):
+            # Skip login when credentials are absent or the password is empty.
+            # `docker login` cannot run non-interactively with an empty password,
+            # e.g. an unauthenticated local registry (localhost:5000).
+            return
         url = shlex.quote(registry["url"])
         username = shlex.quote(registry["username"])
-        password = shlex.quote(registry["password"])
-        return self.execute(f"docker login -u {username} -p {password} {url}")
+        password = registry["password"]
+        return self.execute(
+            f"docker login -u {username} --password-stdin {url}",
+            input=password,
+        )
 
     def docker_inspect_manifest(self, image_tag: str):
         try:
@@ -96,7 +104,10 @@ class Server(Base):
         os.mkdir(bench_directory)
         directories = ["logs", "sites", "config"]
         for directory in directories:
-            os.mkdir(os.path.join(bench_directory, directory))
+            directory_path = os.path.join(bench_directory, directory)
+            os.mkdir(directory_path)
+            # container UID (1000) may differ from host frappe UID; make writable
+            os.chmod(directory_path, 0o777)
 
         bench_config_file = os.path.join(bench_directory, "config.json")
         with open(bench_config_file, "w") as f:
@@ -113,6 +124,9 @@ class Server(Base):
             f"{config['docker_image']} cp -LR config/. configmount"
         )
         self.execute(command, directory=bench_directory)
+        # Files copied by the container (UID 1000) may not be writable by the
+        # host agent user; make them writable so later config updates succeed.
+        self.execute(f"sudo chmod -R 777 {config_directory}", directory=bench_directory)
 
         sites_directory = os.path.join(bench_directory, "sites")
         # Copy sites directory from image to host system
@@ -121,7 +135,9 @@ class Server(Base):
             f"-v {sites_directory}:/home/frappe/frappe-bench/sitesmount "
             f"{config['docker_image']} cp -LR sites/. sitesmount"
         )
-        return self.execute(command, directory=bench_directory)
+        self.execute(command, directory=bench_directory)
+        self.execute(f"sudo chmod -R 777 {sites_directory}", directory=bench_directory)
+        return None
 
     def dump(self):
         return {
@@ -460,7 +476,7 @@ class Server(Base):
         for bench in self.benches:
             archived_sites_path = os.path.join(self.benches_directory, bench, "sites", "archived")
             if os.path.exists(archived_sites_path) and os.path.isdir(archived_sites_path):
-                shutil.rmtree(archived_sites_path)
+                self._remove_directory(archived_sites_path)
 
     @step("Remove Archived Benches")
     def remove_archived_benches(self, force: bool = False):
@@ -479,7 +495,7 @@ class Server(Base):
                     if os.path.isfile(bench_path):
                         os.remove(bench_path)
                     elif os.path.isdir(bench_path):
-                        shutil.rmtree(bench_path)
+                        self._remove_directory(bench_path)
         return {"benches": removed[:100]}
 
     @step("Remove Temporary Files")
@@ -512,18 +528,31 @@ class Server(Base):
             "after": after,
         }
 
+    def _remove_directory(self, path: str):
+        """
+        Remove a directory tree, retrying with elevated privileges if needed.
+
+        Bench files are written by the user inside the bench container, which does not
+        match the agent's user on the host. Removing such a tree as the agent fails with
+        PermissionError because unlinking an entry needs write access to its parent.
+        """
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            self.execute(f"sudo rm -rf {shlex.quote(path)}")
+
     def _move_bench_to_archived_directory(self, bench_name):
         if not os.path.exists(self.archived_directory):
             os.mkdir(self.archived_directory)
         target = os.path.join(self.archived_directory, bench_name)
         if os.path.exists(target):
-            shutil.rmtree(target)
+            self._remove_directory(target)
         bench_directory = os.path.join(self.benches_directory, bench_name)
         assets_directory = os.path.join(bench_directory, "sites", "assets")
 
         # Dropping assets we don't restore that anyways
         if os.path.exists(assets_directory):
-            shutil.rmtree(assets_directory)
+            self._remove_directory(assets_directory)
 
         self.execute(f"mv {bench_directory} {self.archived_directory}")
 
@@ -725,10 +754,18 @@ class Server(Base):
             shutil.move(destination, archived_site_path)
         shutil.move(site.directory, target.sites_directory)
 
-    def execute(self, command, directory=None, skip_output_log=False, non_zero_throw=True):
+    def execute(
+        self,
+        command,
+        directory=None,
+        input=None,
+        skip_output_log=False,
+        non_zero_throw=True,
+    ):
         return super().execute(
             command,
             directory=directory,
+            input=input,
             skip_output_log=skip_output_log,
             non_zero_throw=non_zero_throw,
         )

@@ -224,7 +224,15 @@ class Base:
         if for_update:
             if not self._config_file_lock:
                 self._config_file_lock = filelock.FileLock(self.config_file + ".lock")
-            self._config_file_lock.acquire()
+            try:
+                self._config_file_lock.acquire()
+            except PermissionError:
+                # The lock file is created next to the config file, so this needs write
+                # access to the config's directory. Bench configs are written by the
+                # user inside the bench container, which is not the agent's user on the
+                # host, leaving the directory unwritable for the agent.
+                self.restore_directory_access()
+                self._config_file_lock.acquire()
 
         with open(self.config_file, "r") as f:
             return json.load(f)
@@ -251,12 +259,46 @@ class Base:
         try:
             shutil.copy2(temp_file.name, self.config_file)
             os.remove(temp_file.name)
+            self.restore_config_access()
         except Exception as e:
             os.rename(self.config_file + ".bak", self.config_file)
             raise e
 
         if release_lock and self._config_file_lock:
             self._config_file_lock.release()
+
+    def restore_config_access(self):
+        try:
+            subprocess.run(
+                ["setfacl", "-m", "u:1000:rw,m::rw", self.config_file],
+                check=True,
+                capture_output=True,
+            )
+        except Exception:
+            with suppress(Exception):
+                os.chmod(self.config_file, 0o644)
+
+    def restore_directory_access(self):
+        """
+        Grant the agent write access to the config file's directory.
+
+        The agent has to create the config's lock file and its .bak file there, and
+        both need write permission on the directory itself, not just on the config.
+        """
+        directory = os.path.dirname(self.config_file)
+        try:
+            subprocess.run(
+                ["sudo", "chmod", "777", directory],
+                check=True,
+                capture_output=True,
+            )
+        except Exception as e:
+            raise AgentException(
+                {
+                    "traceback": "".join(traceback.format_exc()),
+                    "command": f"sudo chmod 777 {directory}",
+                }
+            ) from e
 
     def log(self):
         data = self.data.copy()

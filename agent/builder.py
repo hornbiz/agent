@@ -153,6 +153,7 @@ class ContextManager(Base, JobMixin):
         shutil.copytree(
             os.path.join(self.build_config_path, "redis"),
             os.path.join(self.build_directory, "redis"),
+            dirs_exist_ok=True,
         )
 
     def _generate_build_config_files(self):
@@ -641,7 +642,7 @@ class ImageBuilder(Base, JobMixin):
         if self.no_cache:
             command = f"{command} --no-cache"
 
-        return f"{command} - "
+        return f"{command} --load - "
 
     def _get_build_environment(self) -> dict:
         environment = os.environ.copy()
@@ -813,12 +814,16 @@ class PatchImageBuilder(Base, JobMixin):
     @step("Start Base Container")
     def _start_base_container(self):
         """Docker login and pull base image"""
-        self.execute(
-            f"docker login "
-            f"-u {self.registry['username']} "
-            f"-p {self.registry['password']} "
-            f"{self.registry['url']}"
-        )
+        username = self.registry.get("username")
+        password = self.registry.get("password")
+        if username and password:
+            self.execute(
+                f"docker login "
+                f"-u {shlex.quote(username)} "
+                f"--password-stdin "
+                f"{shlex.quote(self.registry['url'])}",
+                input=password,
+            )
         self.execute(f"docker pull {self.base_image}")
         self.execute(f"docker run -d --name {self.container_name} {self.base_image} tail -f /dev/null")
 
