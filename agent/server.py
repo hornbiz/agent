@@ -127,6 +127,7 @@ class Server(Base):
         # Files copied by the container (UID 1000) may not be writable by the
         # host agent user; make them writable so later config updates succeed.
         self.execute(f"sudo chmod -R 777 {config_directory}", directory=bench_directory)
+        self._secure_bench_ssh_config(config_directory)
 
         sites_directory = os.path.join(bench_directory, "sites")
         # Copy sites directory from image to host system
@@ -138,6 +139,21 @@ class Server(Base):
         self.execute(command, directory=bench_directory)
         self.execute(f"sudo chmod -R 777 {sites_directory}", directory=bench_directory)
         return None
+
+    def _secure_bench_ssh_config(self, config_directory):
+        # The bench sshd (StrictModes) rejects a world-writable host key and any
+        # world-writable or foreign-owned directory above its principals file.
+        # Hand config/ and config/ssh to the container user (owner of the files
+        # copied from the image) and drop group/other write; files the agent
+        # rewrites in place stay writable.
+        ssh_directory = os.path.join(config_directory, "ssh")
+        if not os.path.isdir(ssh_directory):
+            return
+        uid = os.stat(ssh_directory).st_uid
+        self.execute(f"sudo chown {uid}:{uid} {config_directory}")
+        self.execute(f"sudo chmod 755 {config_directory} {ssh_directory}")
+        self.execute(f"sudo find {ssh_directory} -type f -exec chmod 644 {{}} +")
+        self.execute(f"sudo chmod 600 {ssh_directory}/ssh_host_rsa_key")
 
     def dump(self):
         return {
