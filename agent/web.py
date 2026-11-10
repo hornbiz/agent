@@ -1867,8 +1867,11 @@ def patch_app(bench, app):
             app,
             data["patch"],
             data["filename"],
-            data["build_assets"],
-            data["revert"],
+            # Custom dashboards may leave these keys out; default rather than
+            # fail the whole request. The agent still rebuilds on its own when
+            # the patch touches frontend files.
+            data.get("build_assets", False),
+            data.get("revert", False),
         )
     )
     return {"job": job}

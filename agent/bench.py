@@ -1047,11 +1047,17 @@ class Bench(Base):
         patch_container_path = self.prepare_app_patch(app, patch, filename)
         self.git_apply(app, revert, patch_container_path)
 
-        if build_assets:
-            # Build only the app that was patched. A full `bench build` rebuilds
-            # every app (frappe, erpnext, ...) and needs far more memory than a
-            # bench container has, so it gets OOM-killed. The patch only touches
-            # `app`, so scoping the build to it is both sufficient and safe.
+        # Build only the app that was patched. A full `bench build` rebuilds
+        # every app (frappe, erpnext, ...) and needs far more memory than a
+        # bench container has, so it gets OOM-killed. The patch only touches
+        # `app`, so scoping the build to it is both sufficient and safe.
+        #
+        # `build_assets` is a dashboard checkbox that is easy to miss (and some
+        # patch dialogs don't send it at all), so also rebuild whenever the
+        # patch itself touches frontend files - the same rule update-in-place
+        # follows (get_should_run_update_phase). Reverting a frontend change
+        # needs the rebuild just as much as applying it.
+        if build_assets or should_rebuild_assets_for_patch(patch):
             self.rebuild(apps=[app])
 
         self.restart()
@@ -1070,9 +1076,11 @@ class Bench(Base):
         patch_container_dir = os.path.join(bench_container_dir, *relative, filename)
 
         patch_path = patch_dir / filename
-        if patch_path.is_file():
-            return patch_container_dir
-
+        # Always write the content we were sent. Press refuses a patch whose
+        # body was already applied to this bench, but nothing stops a *different*
+        # body arriving under the same filename (e.g. a regenerated
+        # from-hash-to-hash patch after a force-push). Keeping the old file and
+        # returning early would silently apply the stale patch instead.
         with patch_path.open("w") as f:
             f.write(patch)
 
@@ -1387,6 +1395,80 @@ def should_migrate_sites(file: str) -> bool:
         ["hooks.py", ".json"],
         ["patches"],
     )
+
+
+def should_rebuild_assets_for_patch(patch: str) -> bool:
+    """
+    Should applying (or reverting) this patch body rebuild assets, judged the
+    same way update-in-place judges a diff: any file it touches is frontend
+    (`.js`, `.tsx`, `frontend/`, `www/`, ...).
+    """
+    return any(should_rebuild_frontend(file) for file in _patch_changed_files(patch))
+
+
+def _patch_changed_files(patch: str) -> list[str]:
+    """
+    Paths a unified diff touches, read from its text only - `git apply` gets the
+    same patch right after, so nothing needs to run here. `diff --git a/x b/x`
+    headers are used when present; a plain unified diff is read off its `+++`
+    lines instead. `/dev/null` sides (additions, deletions) are skipped.
+    """
+    lines = patch.splitlines()
+
+    if any(line.startswith("diff --git ") for line in lines):
+        files = []
+        for line in lines:
+            if paths := _parse_git_diff_file_line(line):
+                a, b = paths
+                files.append(a if b == "/dev/null" else b)
+        return files
+
+    files = []
+    for line in lines:
+        if not line.startswith("+++ "):
+            continue
+        path = _unquote_git_path(line[4:].split("\t")[0])
+        path = path.removeprefix("b/")
+        if path != "/dev/null":
+            files.append(path)
+    return files
+
+
+def _parse_git_diff_file_line(line: str) -> tuple[str, str] | None:
+    """The (a-side, b-side) paths of a `diff --git a/x b/x` header, if it is one."""
+    if not line.startswith("diff --git "):
+        return None
+
+    rest = line[len("diff --git ") :]
+    if rest.startswith('"'):
+        # Paths with specials are C-quoted by git, in order a then b
+        quoted = re.findall(r'"((?:[^"\\]|\\.)*)"', rest)
+        if len(quoted) != 2:
+            return None
+        a, b = (_unquote_git_path(path) for path in quoted)
+    else:
+        # Unquoted paths cannot contain spaces, so this split is safe
+        a, _, b = rest.partition(" b/")
+        if not a.startswith("a/") or not b:
+            return None
+
+    return _git_diff_path_side(a), _git_diff_path_side(b)
+
+
+def _git_diff_path_side(path: str) -> str:
+    # a/foo and b/foo carry their side prefix; /dev/null carries none
+    if path.startswith("a/") or path.startswith("b/"):
+        return path[2:]
+    return path
+
+
+def _unquote_git_path(path: str) -> str:
+    # Unquote just enough: the escapes never hide the suffix or directory a
+    # rebuild decision is made on, so octal and friends are left as-is.
+    if len(path) > 1 and path.startswith('"') and path.endswith('"'):
+        path = path[1:-1]
+        path = path.replace(r"\"", '"').replace(r"\\", "\\")
+    return path
 
 
 def _should_run_phase(
