@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import string
 import tempfile
@@ -616,13 +617,7 @@ class Bench(Base):
 
     @step("Rebuild Bench Assets")
     def rebuild(self, apps: list[str] | None = None, is_inplace: bool = False):
-        if not apps:
-            return self.docker_execute("bench build")
-
-        if len(apps) == 1 and not is_inplace:
-            return self.docker_execute(f"bench build --app {apps[0]}")
-
-        return self.docker_execute(f"bench build --apps {','.join(apps)}")
+        return self.docker_execute(_rebuild_docker_command(apps, is_inplace))
 
     @property
     def apps(self):
@@ -1369,6 +1364,31 @@ def should_setup_requirements_py(file: str) -> bool:
         file,
         ["pyproject.toml", "setup.py", "requirements.txt"],
     )
+
+
+def _rebuild_command(apps: list[str] | None, is_inplace: bool = False) -> str:
+    if not apps:
+        build = "bench build"
+    elif len(apps) == 1 and not is_inplace:
+        build = f"bench build --app {apps[0]}"
+    else:
+        build = f"bench build --apps {','.join(apps)}"
+
+    # `bench build` mirrors each app's public/ directory into sites/assets
+    # *before* it runs the app's own build command. Frontend apps (Vite and
+    # friends) generate their hashed bundles from that build command, so those
+    # files only reach sites/assets on the next build. Until they do, the HTML
+    # that was just written references chunks that 404 and the SPA renders a
+    # blank page. The cached second pass only redoes the asset mirroring, now
+    # that the build command has finished.
+    return f"{build} && {build} --using-cached"
+
+
+def _rebuild_docker_command(apps: list[str] | None, is_inplace: bool = False) -> str:
+    # docker_execute appends the command to `docker exec <bench> ...` and runs
+    # it through the host shell. Without the explicit `bash -lc`, the host
+    # would run everything after `&&` itself instead of inside the container.
+    return f"bash -lc {shlex.quote(_rebuild_command(apps, is_inplace))}"
 
 
 def should_rebuild_frontend(file: str) -> bool:

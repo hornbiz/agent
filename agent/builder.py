@@ -872,7 +872,13 @@ class PatchImageBuilder(Base, JobMixin):
         self._docker_exec(f"{pip} install -e /home/frappe/frappe-bench/apps/{app}")
 
     def _bench_build_app(self, app):
-        self._docker_exec(f"cd /home/frappe/frappe-bench && bench build --app {app} --hard-link")
+        build = f"bench build --app {app} --hard-link"
+        # `bench build` copies app/public into sites/assets before the app's
+        # build command runs, so hashed bundles produced by that command (Vite,
+        # for instance) miss the copy and end up only in the next one. The
+        # resulting image serves HTML pointing at missing chunks (blank page).
+        # A cached second pass mirrors the finished build without rebuilding.
+        self._docker_exec(f"cd /home/frappe/frappe-bench && {build} && {build} --using-cached")
 
     def _docker_exec(self, command: str, publish: bool = True) -> str:
         """Execute a command inside the running container and return the output"""
