@@ -55,6 +55,8 @@ map $cors_origin_{{ bench_name_slug }} $cors_vary_{{ bench_name_slug }} {
 
 # server blocks
 {% if sites -%}
+{# servers that aren't the proxy don't carry the root domain in their config; derive it from the sites #}
+{% set root_domain = domain or (sites[0].name.split('.', 1)[1] if sites else '') %}
 
 {% if standalone %}
 {% for site in sites + ( domains.keys() | list ) %}
@@ -237,7 +239,7 @@ server {
 		;
 
 	location ^~ /.well-known/acme-challenge/ {
-		return 301 http://ssl.{{ domain }}$request_uri;
+		return 301 http://ssl.{{ root_domain }}$request_uri;
 	}
 	location / {
 		return 301 https://$host$request_uri;
@@ -255,6 +257,10 @@ server {
 			{{ domain }}
 		{% endfor -%}
 		;
+
+	location ^~ /.well-known/acme-challenge/ {
+		return 301 http://ssl.{{ root_domain }}$request_uri;
+	}
 
 	root {{ sites_directory }};
 
