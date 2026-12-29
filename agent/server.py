@@ -814,7 +814,6 @@ class Server(Base):
         return super().execute(
             command,
             directory=directory,
-            input=input,
             skip_output_log=skip_output_log,
             non_zero_throw=non_zero_throw,
             input=input,
