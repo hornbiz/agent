@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import threading
 import time
+from collections import Counter
 from datetime import datetime
 from shlex import quote
 from typing import TYPE_CHECKING
@@ -18,12 +19,21 @@ import requests
 
 from agent.base import AgentException, Base
 from agent.database import Database
+from agent.encryption_key import EncryptionKeyRotation
+from agent.file_pruner import FilePruner
 from agent.job import job, step
+from agent.log_pruner import LogPruner
+from agent.mariadb_client import password_env
+from agent.offsite import get_rclone_provider, get_s3_client
+from agent.streamed_upload import StreamedUploads
 from agent.utils import b2mb, compute_file_hash, db_client_cli, db_dump_cli, get_size
 
 if TYPE_CHECKING:
     from agent.bench import Bench
 
+READS_KEY = "allow_reads_during_maintenance"
+# Frappe v16 web processes can use a cached site config for this long
+SITE_CONFIG_CACHE_SECONDS = 60
 LIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
 
 
@@ -39,10 +49,7 @@ class Site(Base):
         self.config_file = os.path.join(self.directory, "site_config.json")
         self.touched_tables_file = os.path.join(self.directory, "touched_tables.json")
         self.previous_tables_file = os.path.join(self.directory, "previous_tables.json")
-        self.analytics_file = os.path.join(
-            self.directory,
-            "analytics.json",
-        )
+        self.previous_reads_file = os.path.join(self.directory, "previous_reads.json")
 
         if not os.path.isdir(self.directory):
             raise OSError(f"Path {self.directory} is not a directory")
@@ -90,7 +97,7 @@ class Site(Base):
             data["apps"][app] = {}
             log = data["apps"][app]
             if app != "frappe":
-                log["install"] = self.bench_execute(f"install-app {app}")
+                log["install"] = self.bench_execute(f"install-app {quote(app)}")
                 output.append(log["install"]["output"])
         data["output"] = "\n".join(output)
         return data
@@ -98,15 +105,15 @@ class Site(Base):
     @step("Install App on Site")
     def install_app(self, app):
         try:
-            return self.bench_execute(f"install-app {app} --force")
+            return self.bench_execute(f"install-app {quote(app)} --force")
         except AgentException as e:
             if "Error: no such option: --force" in e.data["output"]:
-                return self.bench_execute(f"install-app {app}")  # not available in < v14
+                return self.bench_execute(f"install-app {quote(app)}")  # not available in < v14
             raise
 
     @step("Uninstall App from Site")
     def uninstall_app(self, app):
-        return self.bench_execute(f"uninstall-app {app} --no-backup --yes --force")
+        return self.bench_execute(f"uninstall-app {quote(app)} --no-backup --yes --force")
 
     @step("Restore Site")
     def restore_site(
@@ -133,7 +140,7 @@ class Site(Base):
                 "--force restore "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
-                f"--admin-password {admin_password} "
+                f"--admin-password {quote(admin_password)} "
                 f"{public_file_option} "
                 f"{private_file_option} "
                 f"{database_file}"
@@ -299,7 +306,7 @@ class Site(Base):
                 f"reinstall --yes "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
-                f"--admin-password {admin_password}"
+                f"--admin-password {quote(admin_password)}"
             )
         finally:
             self.bench.drop_mariadb_user(self.name, mariadb_root_password, self.database)
@@ -457,17 +464,44 @@ class Site(Base):
     @step("Restore Site Tables")
     def restore_site_tables(self):
         data = {"tables": {}}
-        for backup_file in os.listdir(self.backup_directory):
-            backup_file_path = os.path.join(self.backup_directory, backup_file)
-            output = self.execute(
-                "set -o pipefail && "
-                f"gunzip -c '{backup_file_path}' | "
-                f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} -p{self.password} "
-                f"{self.database}",
-                executable="/bin/bash",
-            )
-            data["tables"][backup_file] = output
+        with self.reads_blocked():
+            for backup_file in os.listdir(self.backup_directory):
+                backup_file_path = os.path.join(self.backup_directory, backup_file)
+                data["tables"][backup_file] = self._load_table_dump(backup_file_path)
         return data
+
+    @contextlib.contextmanager
+    def reads_blocked(self):
+        """Refuse all requests in maintenance mode while tables are restored.
+
+        Frappe v16 serves reads in maintenance mode by default. A slow read locks its
+        tables, and each DROP TABLE of the restore then waits for it.
+        """
+        config = self.get_config(for_update=True)
+        # A killed job never puts the setting back, so its file still has the real one
+        if not os.path.exists(self.previous_reads_file):
+            with open(self.previous_reads_file, "w") as f:
+                json.dump({READS_KEY: config[READS_KEY]} if READS_KEY in config else {}, f)
+        self.set_config({**config, READS_KEY: 0})
+        try:
+            yield
+        finally:
+            with open(self.previous_reads_file) as f:
+                previous = json.load(f)
+            config = self.get_config(for_update=True)
+            config.pop(READS_KEY, None)
+            self.set_config({**config, **previous})
+            os.remove(self.previous_reads_file)
+
+    def _load_table_dump(self, backup_file):
+        # Put back the rows the table had, even ones its JSON CHECK rejects
+        return self.execute_db_client(
+            "set -o pipefail && "
+            f"gunzip -c '{backup_file}' | "
+            f"{db_client_cli()} --init-command='SET SESSION check_constraint_checks=0' "
+            f"-h {self.host} -P {self.db_port} -u {self.user} {self.database}",
+            executable="/bin/bash",
+        )
 
     @step("Update ERPNext Configuration")
     def update_erpnext_config(self, value):
@@ -486,7 +520,7 @@ class Site(Base):
         last_name = quote(last_name)
         if password:
             password = quote(password)
-        command = f"add-system-manager {email} --first-name {first_name} --last-name {last_name}"
+        command = f"add-system-manager {quote(email)} --first-name {first_name} --last-name {last_name}"
         if password:
             command += f" --password {password}"
         return self.bench_execute(command)
@@ -527,7 +561,7 @@ class Site(Base):
 
     @step("Update Saas Plan")
     def update_plan(self, plan):
-        self.bench_execute(f"update-site-plan {plan}")
+        self.bench_execute(f"update-site-plan {quote(plan)}")
 
     def build_bypass_unlink_shim(self, out_path):
         """Compile the bypass_unlink LD_PRELOAD shim from source into ``out_path``.
@@ -639,8 +673,6 @@ class Site(Base):
 
     @step("Upload Site Backup to S3")
     def upload_offsite_backup(self, backup_files, offsite, keep_files_locally_after_offsite_backup: bool):
-        import boto3
-
         offsite_files = {}
         try:
             bucket, auth, prefix = (
@@ -648,21 +680,7 @@ class Site(Base):
                 offsite["auth"],
                 offsite["path"],
             )
-            region = auth.get("REGION")
-
-            if region:
-                s3 = boto3.client(
-                    "s3",
-                    aws_access_key_id=auth["ACCESS_KEY"],
-                    aws_secret_access_key=auth["SECRET_KEY"],
-                    region_name=region,
-                )
-            else:
-                s3 = boto3.client(
-                    "s3",
-                    aws_access_key_id=auth["ACCESS_KEY"],
-                    aws_secret_access_key=auth["SECRET_KEY"],
-                )
+            s3 = get_s3_client(auth)
 
             for backup_file in backup_files.values():
                 file_name = backup_file["file"].split(os.sep)[-1]
@@ -688,7 +706,7 @@ class Site(Base):
 
     @step("Set Administrator Password")
     def set_admin_password(self, password):
-        return self.bench_execute(f"set-admin-password {password}")
+        return self.bench_execute(f"set-admin-password {quote(password)}")
 
     @step("Wait for Enqueued Jobs")
     def wait_till_ready(self):
@@ -710,9 +728,33 @@ class Site(Base):
             raise Exception(
                 f"Site not ready for migration after {WAIT_TIMEOUT}s."
                 f" Site might have lot of jobs in queue. Try again later."
+                f"{self.describe_queued_jobs()}"
             )
 
         return data
+
+    def describe_queued_jobs(self) -> str:
+        """Name the jobs that block the update, so the user knows which ones to look at"""
+        try:
+            jobs = self.get_queued_jobs()
+        except Exception:
+            # The step fails either way, a broken listing must not hide that error
+            return ""
+        if not jobs:
+            return ""
+        return f" Queued jobs: {json.dumps(jobs)}"
+
+    def get_queued_jobs(self, limit: int = 20) -> dict[str, int]:
+        """Queued and running background jobs of the site, as job name to count, largest count first"""
+        kwargs = quote(json.dumps({"site": self.name, "key": "job_name"}))
+        command = f"execute frappe.utils.background_jobs.get_jobs --kwargs {kwargs}"
+        output = self.bench_execute(command)["output"]
+        # `bench execute` prints nothing for an empty result, and warnings can come before the JSON
+        lines = (output or "").strip().splitlines()
+        if not lines:
+            return {}
+        names = json.loads(lines[-1]).get(self.name) or []
+        return dict(Counter(str(name) for name in names).most_common(limit))
 
     @step("Clear Backup Directory")
     def clear_backup_directory(self):
@@ -731,10 +773,10 @@ class Site(Base):
         data = {"tables": {}}
         for table in tables:
             backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
-            output = self.execute(
+            output = self.execute_db_client(
                 "set -o pipefail && "
                 f"{dump_command} --single-transaction --quick --lock-tables=false "
-                f"-h {self.host} -P {self.db_port} -u {self.user} -p{self.password} "
+                f"-h {self.host} -P {self.db_port} -u {self.user} "
                 f"{self.database} '{table}' "
                 f" | gzip > '{backup_file}'",
                 executable="/bin/bash",
@@ -782,13 +824,29 @@ class Site(Base):
         return self.bench_execute("build-search-index")
 
     @job("Clear Cache")
-    def clear_cache_job(self):
-        self.clear_cache()
+    def clear_cache_job(self, clear_sessions: bool = False):
+        self.clear_cache(clear_sessions)
         self.clear_website_cache()
 
     @step("Clear Cache")
-    def clear_cache(self):
-        return self.bench_execute("clear-cache")
+    def clear_cache(self, clear_sessions: bool = False):
+        result = self.bench_execute("clear-cache")
+        if clear_sessions:
+            # Before version 15, clear-cache leaves the sessions in the cache
+            self._clear_sessions()
+        return result
+
+    def _clear_sessions(self):
+        """Clear sessions from the cache only. A session that is still in the database keeps working."""
+        password = urlparse(self.bench.config.get("redis_cache")).password
+        password_arg = f"-a {quote(password)}" if password else ""
+        key = quote(f"{self.database}|session")
+        # A request puts its session back when it ends, so delete every 10 ms for 10 seconds
+        command = f"redis-cli -r 1000 -i 0.01 -p 13000 {password_arg} DEL {key}"
+        output = self.bench.docker_execute(command)["output"]
+        # redis-cli exits with 0 on errors too. The reply to DEL is the number of deleted keys.
+        if not output.strip().split("\n")[-1].isdigit():
+            raise Exception("Could not clear the sessions from the cache")
 
     @step("Clear Website Cache")
     def clear_website_cache(self):
@@ -799,7 +857,7 @@ class Site(Base):
         installed_apps = json.loads(self.bench_execute("execute frappe.get_installed_apps")["output"])
         for app in installed_apps:
             if app not in apps_to_keep:
-                self.bench_execute(f"remove-from-installed-apps '{app}'")
+                self.bench_execute(f"remove-from-installed-apps {quote(app)}")
                 self.bench_execute("clear-cache")
 
     @step("Disable Maintenance Mode")
@@ -815,19 +873,13 @@ class Site(Base):
 
     def _restore_touched_tables(self):
         data = {"restored": {}}
-        for table in self.tables_to_restore:
-            backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
-            if os.path.exists(backup_file):
-                output = self.execute(
-                    "set -o pipefail && "
-                    f"gunzip -c '{backup_file}' | "
-                    f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} -p{self.password} "
-                    f"{self.database}",
-                    executable="/bin/bash",
-                )
-                data["restored"][table] = output
+        with self.reads_blocked():
+            for table in self.tables_to_restore:
+                backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
+                if os.path.exists(backup_file):
+                    data["restored"][table] = self._load_table_dump(backup_file)
 
-        dropped_tables = self.drop_new_tables()
+            dropped_tables = self.drop_new_tables()
         data.update(dropped_tables)
         return data
 
@@ -835,8 +887,8 @@ class Site(Base):
         new_tables = set(self.tables) - set(self.previous_tables)
         data = {"dropped": {}}
         for table in new_tables:
-            output = self.execute(
-                f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} -p{self.password} "
+            output = self.execute_db_client(
+                f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} "
                 f"{self.database} -e 'DROP TABLE `{table}`'"
             )
             data["dropped"][table] = output
@@ -857,20 +909,19 @@ class Site(Base):
     @job("Fix global search")
     def fix_global_search(self):
         self.truncate_global_search()
-        self.rebuild_global_search()
+        self.rebuild_global_search_step()
 
     @step("Truncate Global Search Table")
     def truncate_global_search(self):
-        return self.run_sql_query("TRUNCATE TABLE __global_search", commit=True, as_dict=False)
+        # TRUNCATE recreates a crashed MyISAM table from its definition, even when REPAIR fails
+        result = self.run_sql_query("TRUNCATE TABLE __global_search", commit=True, as_dict=False)
+        if not result["success"]:
+            raise AgentException({"traceback": f"Failed to truncate __global_search: {result['data']}"})
+        return result
 
     @step("Rebuild global search")
     def rebuild_global_search_step(self):
-        import json
-
-        """Execute bench rebuild-global-search command."""
-        result = self.bench_execute("rebuild-global-search")
-
-        return {"output": json.dumps(result)}
+        return self.bench_execute("rebuild-global-search")
 
     def fetch_site_status(self):
         data = {
@@ -893,18 +944,12 @@ class Site(Base):
     def get_timezone(self):
         return self.timezone
 
-    def fetch_site_info(self):
+    def fetch_site_info(self, database_only=False):
         return {
             "config": self.config,
             "timezone": self.get_timezone(),
-            "usage": self.get_usage(),
+            "usage": self.get_usage(database_only=database_only),
         }
-
-    def fetch_site_analytics(self):
-        if not os.path.exists(self.analytics_file):
-            return {}
-        with open(self.analytics_file) as af:
-            return json.load(af)
 
     def sid(self, user="Administrator"):
         code = f"""from frappe.auth import CookieManager, LoginManager
@@ -929,7 +974,7 @@ print(">>>" + frappe.session.sid + "<<<")
             sid = res.group(1)
         if (
             (not sid or sid == user or sid == "Guest")
-            and (output := self.bench_execute(f"browse --user {user}")["output"])
+            and (output := self.bench_execute(f"browse --user {quote(user)}")["output"])
             and (res := re.search(r"\?sid=([a-z0-9]*)", output))
         ):
             sid = res.group(1)
@@ -942,8 +987,8 @@ print(">>>" + frappe.session.sid + "<<<")
             " defkey = 'time_zone' and parent = '__default'"
         )
         try:
-            timezone = self.execute(
-                f"{db_client_cli()} -h {self.host} -P {self.db_port} -u{self.database} -p{self.password} "
+            timezone = self.execute_db_client(
+                f"{db_client_cli()} -h {self.host} -P {self.db_port} -u{self.database} "
                 f'--connect-timeout 3 -sN -e "{query}"'
             )["output"].strip()
         except Exception:
@@ -952,9 +997,9 @@ print(">>>" + frappe.session.sid + "<<<")
 
     @property
     def tables(self):
-        return self.execute(
+        return self.execute_db_client(
             f"{db_client_cli()} --disable-column-names -B -e 'SHOW TABLES' "
-            f"-h {self.host} -P {self.db_port} -u {self.user} -p{self.password} {self.database}"
+            f"-h {self.host} -P {self.db_port} -u {self.user} {self.database}"
         )["output"].split("\n")
 
     @property
@@ -993,14 +1038,19 @@ print(">>>" + frappe.session.sid + "<<<")
         try:
             # shell=True; quote every site_config-derived value so a password/host
             # with shell metacharacters can't execute in the agent process.
-            value = self.execute(
+            value = self.execute_db_client(
                 f"{db_client_cli()} -h {quote(self.host)} -P {quote(str(self.db_port))} "
-                f"-u{quote(self.user)} -p{quote(self.password)} "
+                f"-u{quote(self.user)} "
                 f"--connect-timeout 3 -sN -e {quote(query)}"
             )["output"].strip()
         except Exception:
             return True
         return value == "1"
+
+    def streamed_backup_prefix(self, todays_dt: str) -> str:
+        # Frappe's site slug goes before the marker, so its "*-{slug}-database.sql.gz"
+        # glob for recent backups never matches one of these FIFOs.
+        return f"{todays_dt}-{self.name.replace('.', '_')}-%stream%"
 
     @job("Backup Site", priority="backup")
     def backup_job(  # noqa: C901
@@ -1038,10 +1088,11 @@ print(">>>" + frappe.session.sid + "<<<")
                     {"traceback": "Streaming backup requires rclone, but it was not found on PATH."}
                 )
             todays_dt = datetime.now().strftime("%Y%m%d_%H%M%S")
-            public_file = todays_dt + "-%stream%-files.tar"
-            db_file = todays_dt + "-%stream%-database.sql.gz"
-            private_file = todays_dt + "-%stream%-private-files.tar"
-            config_file = todays_dt + "-%stream%-site_config_backup.json"
+            file_prefix = self.streamed_backup_prefix(todays_dt)
+            public_file = file_prefix + "-files.tar"
+            db_file = file_prefix + "-database.sql.gz"
+            private_file = file_prefix + "-private-files.tar"
+            config_file = file_prefix + "-site_config_backup.json"
 
             files_to_stream = [config_file, db_file]
             if with_files:
@@ -1066,13 +1117,8 @@ print(">>>" + frappe.session.sid + "<<<")
             # letting a raw KeyError abort it with an opaque traceback.
             try:
                 # press stores PROVIDER as a human label (e.g. "AWS S3"), not
-                # rclone's provider name. Map the label to (rclone --s3-provider
-                # value, endpoint). The boto3 (non-streaming) path ignores
-                # PROVIDER entirely, so this mapping lives only here.
-                providers = {
-                    "AWS S3": ("AWS", f"s3.{auth['REGION']}.amazonaws.com"),
-                }
-                rclone_provider, endpoint = providers[auth["PROVIDER"]]
+                # rclone's provider name, so map it to (--s3-provider, endpoint).
+                rclone_provider, endpoint = get_rclone_provider(auth)
                 s3_flags = [
                     "--s3-provider",
                     rclone_provider,
@@ -1198,6 +1244,11 @@ print(">>>" + frappe.session.sid + "<<<")
                                     "rclone",
                                     "rcat",
                                     *s3_flags,
+                                    # Log the result and bytes sent, so the step output shows what rcat did
+                                    "-v",
+                                    "--stats",
+                                    "1h",
+                                    "--stats-one-line",
                                     # Keep rclone's memory footprint small. earlyoom (running on the
                                     # hosts) kills the highest OOM-score non-avoided process under
                                     # memory pressure; the DB is on its --avoid list, so a fat rclone
@@ -1453,56 +1504,12 @@ print(">>>" + frappe.session.sid + "<<<")
         if failed_uploads or len(rclone_results) != len(files_to_stream):
             raise AgentException({"traceback": f"Streaming backup upload to S3 failed: {failed_uploads}"})
 
+        # rcat can exit 0 and leave no object, so fail unless every object is in S3
+        sizes, log = StreamedUploads(s3_flags, s3_env, bucket, prefix).verify(s3_names, rclone_results)
+
         # Rebuild the structured response press's backup callback expects:
         # `backups` keyed by type with file/size/url, and `offsite` mapping
         # each uploaded filename to its path inside the bucket.
-        #
-        # Sizes are read back with rclone (not boto3) so we reuse the exact
-        # S3 flags the upload succeeded with - the offsite auth can omit
-        # REGION, which makes boto3 build an invalid endpoint but rclone
-        # tolerates it. The size is best-effort metadata: a lookup hiccup must
-        # never fail a backup that already uploaded successfully.
-        def get_uploaded_size(s3_name):
-            try:
-                listing = subprocess.run(
-                    [
-                        "rclone",
-                        "lsjson",
-                        *s3_flags,
-                        # The uploads are already done; this is best-effort
-                        # metadata. Bound it like the rcat uploads so a transient
-                        # S3 outage after upload can't wedge the worker forever -
-                        # rclone's own timeouts plus a hard Python backstop ensure
-                        # we fall through to size 0 instead of hanging.
-                        "--contimeout",
-                        "60s",
-                        "--timeout",
-                        "60s",
-                        "--retries",
-                        "1",
-                        "--low-level-retries",
-                        "3",
-                        f":s3:{bucket}/{prefix}/{s3_name}",
-                    ],
-                    capture_output=True,
-                    env=s3_env,
-                    timeout=120,
-                )
-                if listing.returncode != 0:
-                    print(f"rclone lsjson failed for {s3_name}: {listing.stderr.decode()}")
-                    return 0
-                entries = json.loads(listing.stdout.decode() or "[]")
-                return entries[0]["Size"] if entries else 0
-            except (
-                ValueError,
-                KeyError,
-                IndexError,
-                OSError,
-                subprocess.TimeoutExpired,
-            ) as e:
-                print(f"Could not determine uploaded size for {s3_name}: {e}")
-                return 0
-
         backup_files = {}
         uploaded_files = {}
         for file in files_to_stream:
@@ -1510,13 +1517,13 @@ print(">>>" + frappe.session.sid + "<<<")
             offsite_path = os.path.join(prefix, s3_name)
             backup_files[file_types[file]] = {
                 "file": s3_name,
-                "size": get_uploaded_size(s3_name),
+                "size": sizes[file],
                 "url": f"https://{self.name}/backups/{s3_name}",
                 "path": offsite_path,
             }
             uploaded_files[s3_name] = offsite_path
 
-        return {"backups": backup_files, "offsite": uploaded_files}
+        return {"backups": backup_files, "offsite": uploaded_files, "output": log}
 
     @job("Optimize Tables")
     def optimize_tables_job(self, tables: list[str] | None):
@@ -1533,9 +1540,9 @@ print(">>>" + frappe.session.sid + "<<<")
         for table in tables:
             query = f"OPTIMIZE TABLE `{table}`"
             try:
-                self.execute(
+                self.execute_db_client(
                     f"{db_client_cli()} -sN -h {self.host} -P {self.db_port} "
-                    f"-u{self.user} -p{self.password} {self.database} -e '{query}'"
+                    f"-u{self.user} {self.database} -e '{query}'"
                 )
                 optimized_tables.append(table)
             except:  # noqa # pylint: disable=bare-except
@@ -1560,6 +1567,58 @@ print(">>>" + frappe.session.sid + "<<<")
             )
 
         return {"output": "\n\n".join(message_parts)}
+
+    def fetch_prunable_logs(self):
+        return LogPruner(self.db_instance()).stats()
+
+    @job("Prune Logs")
+    def prune_logs_job(self, doctypes: list[str], older_than_days: int):
+        deleted = self.prune_logs(doctypes, older_than_days)
+        # Deleted rows leave free pages in the table, so rebuild it to give the space back
+        if pruned_tables := [table for table, rows in deleted.items() if rows]:
+            self.optimize_tables(pruned_tables)
+        return {"deleted": deleted}
+
+    @step("Prune Logs")
+    def prune_logs(self, doctypes: list[str], older_than_days: int):
+        return LogPruner(self.db_instance()).prune(doctypes, older_than_days)
+
+    @job("Prune Files")
+    def prune_files_job(self, file_types: list[str], older_than_days: int):
+        return {"deleted": self.prune_files(file_types, older_than_days)}
+
+    @step("Prune Files")
+    def prune_files(self, file_types: list[str], older_than_days: int):
+        return FilePruner(self.directory, self.db_instance()).prune(file_types, older_than_days)
+
+    @job("Rotate Encryption Key")
+    def rotate_encryption_key_job(self):
+        rotation = EncryptionKeyRotation(self)
+        rotation.validate()
+        in_maintenance_mode = bool(self.config.get("maintenance_mode"))
+        if not in_maintenance_mode:
+            self.enable_maintenance_mode()
+        try:
+            self.wait_for_config_cache()
+            self.wait_till_ready()
+            result = self.rotate_encryption_key(rotation)
+            # Two-factor secrets are cached with the old key
+            self.clear_cache()
+        finally:
+            # With the wrong key in its config, a live site would save passwords that are lost later
+            if not in_maintenance_mode and rotation.config_matches_database:
+                self.disable_maintenance_mode()
+        return result
+
+    @step("Wait for Config Cache")
+    def wait_for_config_cache(self):
+        """Wait until every process of the site has seen maintenance mode"""
+        age = time.time() - os.path.getmtime(self.config_file)
+        time.sleep(min(max(SITE_CONFIG_CACHE_SECONDS - age, 0), SITE_CONFIG_CACHE_SECONDS))
+
+    @step("Rotate Encryption Key")
+    def rotate_encryption_key(self, rotation: EncryptionKeyRotation):
+        return rotation.run()
 
     @staticmethod
     def pick_stream_chunk_size(file_size_bytes, total_ram_bytes):
@@ -1628,8 +1687,12 @@ print(">>>" + frappe.session.sid + "<<<")
 
         return backups
 
-    def get_usage(self):
+    def get_usage(self, database_only=False):
         """Returns Usage in bytes"""
+        if database_only:
+            # Only the database size is needed; skip the file-size walk.
+            return {"database": b2mb(self.get_database_size())}
+
         backup_directory = os.path.join(self.directory, "private", "backups")
         public_directory = os.path.join(self.directory, "public")
         private_directory = os.path.join(self.directory, "private")
@@ -1640,10 +1703,6 @@ print(">>>" + frappe.session.sid + "<<<")
             "private": b2mb(get_size(private_directory, ignore_dirs=["backups"])),
             "backups": b2mb(get_size(backup_directory)),
         }
-
-    def get_analytics(self):
-        analytics = self.bench_execute("execute frappe.utils.get_site_info")["output"]
-        return json.loads(analytics)
 
     def get_database_size(self):
         config = {}
@@ -1656,8 +1715,8 @@ print(">>>" + frappe.session.sid + "<<<")
 
             query = f'SELECT size FROM press_meta.schema_sizes WHERE `schema` = "{self.database}"'
             command = f"{db_client_cli()} -sN -h {self.host} -P {self.db_port} \
-                    -u{self.user} -p{self.password} -e '{query}'"
-            database_size = self.execute(command).get("output")
+                    -u{self.user} -e '{query}'"
+            database_size = self.execute_db_client(command).get("output")
 
         except Exception:
             # Fallback to old way if press_meta is not available
@@ -1671,8 +1730,8 @@ print(">>>" + frappe.session.sid + "<<<")
                 " GROUP BY `table_schema`"
             )
             command = f"{db_client_cli()} -sN -h {self.host} -P {self.db_port} \
-                -u{self.user} -p{self.password} -e '{query}'"
-            database_size = self.execute(command).get("output")
+                -u{self.user} -e '{query}'"
+            database_size = self.execute_db_client(command).get("output")
 
         try:
             assert database_size is not None, "Could not fetch database size"
@@ -1684,9 +1743,9 @@ print(">>>" + frappe.session.sid + "<<<")
         if not columns:
             columns = []
 
-        command = f"describe-database-table --doctype '{doctype}' "
+        command = f"describe-database-table --doctype {quote(doctype)} "
         for column in columns:
-            command += f"--column {column} "
+            command += f"--column {quote(column)} "
         try:
             output = self.bench_execute(command)["output"]
             return json.loads(output)
@@ -1709,9 +1768,9 @@ print(">>>" + frappe.session.sid + "<<<")
 
     @step("Add Database Index With Bench Command")
     def _add_database_index(self, doctype, columns):
-        command = f"add-database-index --doctype '{doctype}' "
+        command = f"add-database-index --doctype {quote(doctype)} "
         for column in columns:
-            command += f"--column '{column}' "
+            command += f"--column {quote(column)} "
 
         return self.bench_execute(command)
 
@@ -1722,8 +1781,8 @@ print(">>>" + frappe.session.sid + "<<<")
             f' WHERE `table_schema` = "{self.database}"'
             " GROUP BY `table_schema`"
         )
-        command = f"{db_client_cli()} -sN -h {self.host} -P {self.db_port} -u{self.user} -p{self.password} -e '{query}'"  # noqa: E501
-        database_size = self.execute(command).get("output")
+        command = f"{db_client_cli()} -sN -h {self.host} -P {self.db_port} -u{self.user} -e '{query}'"
+        database_size = self.execute_db_client(command).get("output")
 
         try:
             return int(database_size)
@@ -1740,8 +1799,8 @@ print(">>>" + frappe.session.sid + "<<<")
                 " AND ((`data_free` / (`data_length` + `index_length`)) > 0.2"
                 " OR `data_free` > 100 * 1024 * 1024)"
             )
-            command = f"{db_client_cli()} -sN -h {self.host} -P {self.db_port} -u{self.user} -p{self.password} -e '{query}'"  # noqa: E501
-            output = self.execute(command).get("output")
+            command = f"{db_client_cli()} -sN -h {self.host} -P {self.db_port} -u{self.user} -e '{query}'"
+            output = self.execute_db_client(command).get("output")
             return [line.split("\t") for line in output.splitlines()]
         except Exception:
             return []
@@ -1773,9 +1832,24 @@ print(">>>" + frappe.session.sid + "<<<")
     def _fetch_database_table_sizes(self, database: Database):
         return database.fetch_database_table_sizes()
 
-    def run_sql_query(self, query: str, commit: bool = False, as_dict: bool = False):
+    def run_sql_query(
+        self,
+        query: str,
+        commit: bool = False,
+        as_dict: bool = False,
+        max_rows: int | None = None,
+        max_statement_time: float | None = None,
+    ):
         db = self.db_instance()
-        success, output = db.execute_query(query, commit=commit, as_dict=as_dict)
+        # Without commit, a query only reads: the database refuses writes, not just a rollback
+        success, output = db.execute_query(
+            query,
+            commit=commit,
+            as_dict=as_dict,
+            read_only=not commit,
+            max_rows=max_rows,
+            max_statement_time=max_statement_time,
+        )
         response = {"success": success, "data": output}
         if not success and hasattr(db, "last_executed_query"):
             response["failed_query"] = db.last_executed_query
@@ -1821,6 +1895,11 @@ print(">>>" + frappe.session.sid + "<<<")
 
     def kill_database_process(self, pid: str, mariadb_root_password: str):
         return self.db_instance(username="root", password=mariadb_root_password).kill_process(pid)
+
+    def execute_db_client(self, command, executable=None):
+        # The password stays out of argv, logs and job data
+        with password_env(self.password) as env:
+            return self.execute(command, executable=executable, env=env)
 
     def db_instance(self, username: str | None = None, password: str | None = None) -> Database:
         if not username:

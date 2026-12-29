@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import string
+import subprocess
 import tempfile
 import traceback
 from contextlib import suppress
@@ -16,16 +17,19 @@ from glob import glob
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path, PurePath
 from random import choices
+from shlex import quote
 from textwrap import indent
 from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import urlparse
 
 import requests
 
+from agent import code_reader
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
-from agent.job import job, step
+from agent.job import JOB_ID_VARIABLE, job, record_job_container, step
+from agent.mariadb_client import password_env
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
 
@@ -156,23 +160,13 @@ class Bench(Base):
 
         return info
 
-    def fetch_sites_analytics(self):
-        analytics = {}
-        for site in self.sites.values():
-            try:
-                analytics[site.name] = site.fetch_site_analytics()
-            except Exception:
-                import traceback
-
-                traceback.print_exc()
-        return analytics
-
-    def execute(self, command, input=None, non_zero_throw=True):
+    def execute(self, command, input=None, non_zero_throw=True, env=None):
         return super().execute(
             command,
             directory=self.directory,
             input=input,
             non_zero_throw=non_zero_throw,
+            env=env,
         )
 
     def docker_execute(
@@ -190,7 +184,11 @@ class Bench(Base):
             workdir = os.path.join(workdir, subdir)
 
         if self.bench_config.get("single_container"):
-            command = f"docker exec {as_root} -w {workdir} {interactive} {self.name} {command}"
+            job_env = ""
+            if hasattr(self.job_record, "model"):
+                job_env = f"-e {JOB_ID_VARIABLE}={self.job_record.model.id}"
+                record_job_container(self.job_record.model.id, self.name)
+            command = f"docker exec {as_root} {job_env} -w {workdir} {interactive} {self.name} {command}"
         else:
             service = f"{self.name}_worker_default"
             task = self.execute(f"docker service ps -f desired-state=Running -q --no-trunc {service}")[
@@ -199,6 +197,50 @@ class Bench(Base):
             command = f"docker exec {as_root} -w {workdir} {interactive} {service}.1.{task} {command}"
 
         return self.execute(command, input=input, non_zero_throw=non_zero_throw)
+
+    def read_code(self, tool: str, args: list[str]) -> dict:
+        """Run one read-only command on the bench's app code. See agent.code_reader for what's allowed."""
+        command, paths = code_reader.build_command(tool, args)
+        container = ["docker", "exec", "-w", code_reader.APPS_DIRECTORY, self.container_name()]
+        # Symlinks are followed inside the container, where the code is, before anything is read
+        resolved = self.run_code_command([*container, "realpath", "-e", "--", *paths])
+        if resolved.returncode:
+            raise code_reader.CodeReadError(resolved.stdout.strip() or "A path doesn't exist")
+        if not all(code_reader.is_inside_apps(path) for path in resolved.stdout.splitlines()):
+            raise code_reader.CodeReadError("Paths must stay inside the bench's apps directory")
+
+        timeout = ["timeout", str(code_reader.TIMEOUT_SECONDS)]
+        try:
+            result = self.run_code_command([*container, *timeout, *command])
+        except subprocess.TimeoutExpired as error:
+            raise code_reader.CodeReadError("The command took too long. Narrow it down.") from error
+        output = result.stdout
+        truncated = len(output) > code_reader.MAX_OUTPUT_CHARS
+        return {
+            "output": output[: code_reader.MAX_OUTPUT_CHARS],
+            "returncode": result.returncode,
+            "truncated": truncated,
+        }
+
+    def run_code_command(self, command: list[str]) -> subprocess.CompletedProcess:
+        # A list, never a shell: the arguments come from outside the server
+        return subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=code_reader.TIMEOUT_SECONDS + 10,
+            check=False,
+        )
+
+    def container_name(self) -> str:
+        """The container that runs the bench's code."""
+        if self.bench_config.get("single_container"):
+            return self.name
+        service = f"{self.name}_worker_default"
+        task = self.execute(f"docker service ps -f desired-state=Running -q --no-trunc {service}")["output"]
+        return f"{service}.1.{task.split()[0]}"
 
     @step("New Site")
     def bench_new_site(self, name, mariadb_root_password, admin_password):
@@ -222,7 +264,7 @@ class Bench(Base):
                 f"bench new-site --no-mariadb-socket "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
-                f"--admin-password {admin_password} "
+                f"--admin-password {quote(admin_password)} "
                 f"--db-name {site_database} {name}"
             )
             # bench new-site runs in the container as UID 1000 (ubuntu), so the
@@ -302,8 +344,7 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = f'mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} -e "{query}"'
-            self.execute(command)
+            self.execute_as_mariadb_root(query, mariadb_root_password)
         return database, user, password
 
     def drop_mariadb_user(self, site, mariadb_root_password, database=None):
@@ -315,8 +356,13 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = f'mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} -e "{query}"'
-            self.execute(command)
+            self.execute_as_mariadb_root(query, mariadb_root_password)
+
+    def execute_as_mariadb_root(self, query, mariadb_root_password):
+        # The query can hold a password, so it goes through stdin; neither is in argv or job data
+        command = f"mysql -h {self.host} -P {self.db_port} -uroot"
+        with password_env(mariadb_root_password) as env:
+            return self.execute(command, input=query, env=env)
 
     def fetch_monitor_data(self):
         lines = []
@@ -433,6 +479,7 @@ class Bench(Base):
         public,
         private,
         skip_failing_patches,
+        skip_migrate=False,
     ):
         files = self.download_files(name, database, public, private)
         self.bench_new_site(name, mariadb_root_password, admin_password)
@@ -452,7 +499,8 @@ class Bench(Base):
         finally:
             self.delete_downloaded_files(files["directory"])
         site.uninstall_unavailable_apps(apps)
-        site.migrate(skip_failing_patches=skip_failing_patches)
+        if not skip_migrate:
+            site.migrate(skip_failing_patches=skip_failing_patches)
         site.set_admin_password(admin_password)
         site.enable_scheduler()
         self.setup_nginx()
@@ -542,11 +590,11 @@ class Bench(Base):
         return backups
 
     @step("Bench Setup NGINX")
-    def setup_nginx(self):
+    def setup_nginx(self, ignore_missing_site_configs=False):
         from filelock import FileLock
 
         with FileLock(os.path.join(self.directory, "nginx.config.lock")):
-            self.generate_nginx_config()
+            self.generate_nginx_config(ignore_missing_site_configs=ignore_missing_site_configs)
         return self.server._reload_nginx()
 
     @step("Bench Setup NGINX Target")
@@ -563,9 +611,22 @@ class Bench(Base):
                 if site.name.endswith("." + wildcard_domain):
                     site.host = "*." + wildcard_domain
 
-    def generate_nginx_config(self):
-        sites = [s for s in self.valid_sites.values()]
-        domains = _get_domains(sites)
+    def generate_nginx_config(self, ignore_missing_site_configs=False):
+        sites = list(self.valid_sites.values())
+        while True:
+            try:
+                domains = _get_domains(sites)
+                cors_origins = _get_cors_origins(sites, self.common_site_config.get("allow_cors"))
+            except FileNotFoundError as error:
+                missing_site = next((site for site in sites if site.config_file == error.filename), None)
+                if not ignore_missing_site_configs or not missing_site:
+                    raise
+
+                # Parallel site updates can move a site after this source bench's site list is read.
+                # Ignore that stale entry only site update jobs
+                sites.remove(missing_site)
+                continue
+            break
 
         if standalone := self.server.config.get("standalone"):
             self._set_sites_host(sites)
@@ -586,8 +647,9 @@ class Bench(Base):
             "error_pages_directory": self.server.error_pages_directory,
             "nginx_directory": self.server.nginx_directory,
             "tls_protocols": self.server.config.get("tls_protocols"),
+            "dhparam_file": self.server.dhparam_file,
             "code_server": codeserver,
-            "cors_origins": _get_cors_origins(sites, self.common_site_config.get("allow_cors")),
+            "cors_origins": cors_origins,
         }
         nginx_config = os.path.join(self.directory, "nginx.conf")
 
@@ -665,8 +727,7 @@ class Bench(Base):
                 updated = True
                 content += requirepass_line
 
-            with open(conf_file, "w") as f:
-                f.write(content)
+            self.write_file_with_backup(conf_file, content)
 
         return updated
 
@@ -744,6 +805,7 @@ class Bench(Base):
                 "is_code_server_enabled": self.bench_config.get("is_code_server_enabled", False),
                 "custom_workers": self.common_site_config.get("workers", {}),
                 "custom_workers_group": self._get_custom_workers_group(),
+                "is_flow_server_enabled": self.common_site_config.get("flow_server_manager") == "supervisor",
                 "host_server": self.server.config["name"],
             },
             supervisor_config,
@@ -845,11 +907,11 @@ class Bench(Base):
 
     def start(self, secondary_server_private_ip: str | None = None):
         if self.bench_config.get("single_container"):
-            try:
+            # A stop that times out must not skip the rm, or docker run hits a name conflict
+            with suppress(Exception):
                 self.execute(f"docker stop {self.name}")
-                self.execute(f"docker rm {self.name}")
-            except Exception:
-                pass
+            with suppress(Exception):
+                self.execute(f"docker rm --force {self.name}")
 
             ssh_port = self.bench_config.get("ssh_port", self.bench_config["web_port"] + 4000)
             ssh_ip = secondary_server_private_ip or self.bench_config.get("private_ip", "127.0.0.1")
@@ -967,12 +1029,15 @@ class Bench(Base):
                 sites[directory] = Site(directory, self)
             except json.decoder.JSONDecodeError as jde:
                 output = self.readable_jde_err(f"Error parsing JSON in {directory}", jde)
-                try:
-                    self.execute(
-                        f"echo '{output}';exit {int(validate_configs)}",
-                    )  # exit 1 to make sure the job fails and shows output
-                except AgentException as e:
-                    raise InvalidSiteConfigException(e.data, directory) from e
+                self.data = end_execution(
+                    get_execution_result("Parse site_config.json", self.directory),
+                    output,
+                    "Failure" if validate_configs else "Success",
+                )
+                self.skip_output_log = False
+                self.log()
+                if validate_configs:
+                    raise InvalidSiteConfigException(self.data, directory) from jde
             except Exception:
                 pass
         return sites
@@ -1731,7 +1796,10 @@ def _normalize_cors_origins(origins: str | list[str] | None) -> list[str]:
     return normalized
 
 
-def _get_cors_origins(sites: list[Site], bench_cors: str | list[str] | None = None) -> list[tuple[str, str]]:
+def _get_cors_origins(
+    sites: list[Site],
+    bench_cors: str | list[str] | None = None,
+) -> list[tuple[str, str]]:
     """Return nginx map entries for site-aware CORS responses.
 
     Exact origins are matched against ``$host:$http_origin`` and echoed back

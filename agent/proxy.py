@@ -39,6 +39,7 @@ class Proxy(Server):
         self.upstreams_directory = os.path.join(self.nginx_directory, "upstreams")
         self.hosts_directory = os.path.join(self.nginx_directory, "hosts")
         self.error_pages_directory = os.path.join(self.directory, "repo", "agent", "pages")
+        self.dhparam_file = os.path.join(self.directory, "repo", "agent", "tls", "ffdhe2048.pem")
         self._proxy_config_modification_lock = None
         self.job = None
         self.step = None
@@ -355,6 +356,7 @@ class Proxy(Server):
                     "large_upload_path", "/api/method/press.api.site.receive_upload"
                 ),
                 "large_upload_body_size": config.get("large_upload_body_size", "5g"),
+                "dhparam_file": self.dhparam_file,
             }
 
         self._render_template(
