@@ -234,8 +234,16 @@ class Base:
                 self.restore_directory_access()
                 self._config_file_lock.acquire()
 
-        with open(self.config_file, "r") as f:
-            return json.load(f)
+        try:
+            with open(self.config_file, "r") as f:
+                return json.load(f)
+        except PermissionError:
+            # Configs rewritten inside the bench container (e.g. by migrate) are
+            # owned by the container user and lose the agent's ACL, which made the
+            # site look missing to the agent. Grant the agent access back and retry.
+            self.restore_agent_config_access()
+            with open(self.config_file, "r") as f:
+                return json.load(f)
 
     def set_config(self, value: dict, indent=1, release_lock: bool = True):
         """
@@ -277,6 +285,13 @@ class Base:
         except Exception:
             with suppress(Exception):
                 os.chmod(self.config_file, 0o644)
+
+    def restore_agent_config_access(self):
+        subprocess.run(
+            ["sudo", "setfacl", "-m", f"u:{os.getuid()}:rw,u:1000:rw,m::rw", self.config_file],
+            check=True,
+            capture_output=True,
+        )
 
     def restore_directory_access(self):
         """
