@@ -272,9 +272,20 @@ class Bench(Base):
             # agent user (frappe) then needs to write site_config.json (and its
             # lock file) inside it, so make the site dir writable on the host.
             self.execute(f"sudo chmod -R 777 sites/{name}")
+            self._secure_site_private_directory(name)
             return result
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)
+
+    def _secure_site_private_directory(self, name):
+        # private/ holds backups (database dumps, site_config with passwords) and
+        # private files. Only the host agent user and the container user (UID 1000)
+        # need it. The default ACL makes everything created later private too, and
+        # it moves along when the site is updated to another bench or archived.
+        private_directory = f"sites/{name}/private"
+        access = f"u:{os.getuid()}:rwX,u:1000:rwX,o::---"
+        self.execute(f"sudo setfacl -R -P -m {access} {private_directory}")
+        self.execute(f"sudo setfacl -R -P -d -m {access} {private_directory}")
 
     @job("Create User", priority="high")
     def create_user(
