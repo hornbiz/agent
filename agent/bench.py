@@ -1457,7 +1457,31 @@ def _rebuild_command(apps: list[str] | None, is_inplace: bool = False) -> str:
     # that was just written references chunks that 404 and the SPA renders a
     # blank page. The cached second pass only redoes the asset mirroring, now
     # that the build command has finished.
-    return f"{build} && {build} --using-cached"
+    #
+    # The second pass comes over a minute after that HTML went live, so the
+    # new files are also mirrored while the first pass runs. Old ones stay until
+    # the second pass, for pages that are still cached.
+    return f"{_mirror_new_assets_command(apps)} {build} && {build} --using-cached"
+
+
+def _mirror_new_assets_command(apps: list[str] | None) -> str:
+    """
+    Background loop that copies files the running build adds to public/ into
+    sites/assets. It ends with the shell that runs the build. Apps whose assets
+    are symlinked need no copy.
+    """
+    names = " ".join(shlex.quote(app) for app in apps) if apps else "$(cat sites/apps.txt)"
+    return (
+        "started=$(mktemp); "
+        "{ while sleep 1; do "
+        f"for app in {names}; do "
+        "public=apps/$app/$app/public; assets=sites/assets/$app; "
+        "if [ -d $assets ] && [ ! -L $assets ] "
+        "&& [ -n \"$(find $public -type f -newer $started -print -quit)\" ]; then "
+        "cp -ruL $public/. $assets/; fi; "
+        "done; done; } > /dev/null 2>&1 & "
+        "mirror=$!; trap 'kill $mirror; rm -f $started' EXIT;"
+    )
 
 
 def _rebuild_docker_command(apps: list[str] | None, is_inplace: bool = False) -> str:
