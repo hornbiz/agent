@@ -368,6 +368,31 @@ class ContextManager(Base, JobMixin):
 
         additional_packages = self._parse_additional_packages()
         self._inject_additional_packages(additional_packages)
+        self._fix_git_safe_directory()
+
+    def _fix_git_safe_directory(self):
+        """Let git read the app repos that are bind-mounted into the build.
+
+        The agent clones them as the host's frappe user, whose UID can differ
+        from that of the image's frappe user. Git then refuses the clone from
+        file:///home/frappe/context/apps/<app> ("dubious ownership").
+
+        This has to be in the global gitconfig: git clears GIT_CONFIG_* env vars
+        for the upload-pack process that `git clone file://` starts, and that is
+        the process doing the check.
+        """
+        dockerfile_path = os.path.join(self.build_directory, "Dockerfile")
+        with open(dockerfile_path, "r") as f:
+            content = f.read()
+
+        # In the Dockerfile from Press this runs as the frappe user, before any app is cloned
+        marker = "RUN git config --global advice.detachedHead false"
+        safe = "RUN git config --global --add safe.directory '*'"
+        if safe in content or marker not in content:
+            return
+
+        with open(dockerfile_path, "w") as f:
+            f.write(content.replace(marker, f"{marker}\n{safe}", 1))
 
 
 @dataclass
