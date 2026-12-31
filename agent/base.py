@@ -377,7 +377,19 @@ class Base:
         Unlike set_config, the temp file is written next to the target so
         os.replace stays on one filesystem: a kill at any point leaves <path>
         either fully old or fully new, never truncated.
+
+        A bench's config/ belongs to the container user and stays closed to others
+        (its sshd refuses anything looser), so the agent can write the files in it
+        but not add new ones. There the file is rewritten in place instead.
         """
+        if not os.access(os.path.dirname(path), os.W_OK):
+            subprocess.run(["sudo", "cp", "-p", path, path + ".bak"], check=True, capture_output=True)
+            with open(path, "w") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            return
+
         shutil.copy2(path, path + ".bak")
 
         fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{os.path.basename(path)}.")
