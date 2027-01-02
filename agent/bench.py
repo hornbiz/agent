@@ -279,13 +279,20 @@ class Bench(Base):
 
     def _secure_site_private_directory(self, name):
         # private/ holds backups (database dumps, site_config with passwords) and
-        # private files. Only the host agent user and the container user (UID 1000)
-        # need it. The default ACL makes everything created later private too, and
-        # it moves along when the site is updated to another bench or archived.
+        # private files. The host agent user and the container user (UID 1000) need
+        # full access. Nginx (www-data) sends downloads itself after Frappe approves
+        # them (X-Accel-Redirect), so it may read backups and files, nothing else.
+        # The default ACL makes everything created later private too, and it moves
+        # along when the site is updated to another bench or archived.
         private_directory = f"sites/{name}/private"
         access = f"u:{os.getuid()}:rwX,u:1000:rwX,o::---"
         self.execute(f"sudo setfacl -R -P -m {access} {private_directory}")
         self.execute(f"sudo setfacl -R -P -d -m {access} {private_directory}")
+
+        downloads = f"{private_directory}/backups {private_directory}/files"
+        self.execute(f"sudo setfacl -m u:www-data:--x {private_directory}")
+        self.execute(f"sudo setfacl -R -P -m u:www-data:rX {downloads}")
+        self.execute(f"sudo setfacl -R -P -d -m u:www-data:rX {downloads}")
 
     @job("Create User", priority="high")
     def create_user(
